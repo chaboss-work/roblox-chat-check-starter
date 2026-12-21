@@ -1,0 +1,811 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4"><Item class="Workspace" referent="RBX00000000"><Properties><string name="Name">Workspace</string></Properties><Item class="Part" referent="RBX00000001"><Properties><string name="Name">Baseplate</string><bool name="Anchored">true</bool><Vector3 name="size"><X>512</X><Y>20</Y><Z>512</Z></Vector3><CoordinateFrame name="CFrame"><X>0</X><Y>-10</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame><Color3uint8 name="Color3uint8">4284193355</Color3uint8></Properties></Item><Item class="SpawnLocation" referent="RBX00000002"><Properties><string name="Name">SpawnLocation</string><bool name="Anchored">true</bool><Vector3 name="size"><X>12</X><Y>1</Y><Z>12</Z></Vector3><CoordinateFrame name="CFrame"><X>0</X><Y>0.5</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame><Color3uint8 name="Color3uint8">4280230707</Color3uint8></Properties></Item></Item><Item class="ReplicatedStorage" referent="RBX00000005"><Properties><string name="Name">ReplicatedStorage</string></Properties><Item class="Folder" referent="RBX00000004"><Properties><string name="Name">ChatCheck</string></Properties><Item class="ModuleScript" referent="RBX00000003"><Properties><string name="Name">Reasons</string><ProtectedString name="Source"><![CDATA[--[[
+	Reason codes returned by ChatCheck and PlayerText, and the text to show players.
+	Works on the server and the client:
+		local Reasons = require(game.ReplicatedStorage.ChatCheck.Reasons)
+		statusLabel.Text = Reasons.describe(result.reason, result.wait)
+
+	Roblox's API answers only yes or no. It never says why chat is off, so these texts name the possible causes
+	Roblox lists and never claim which one it was. Change the wording to fit your game.
+]]
+
+local Reasons = {}
+
+Reasons.Text = {
+	ok = "Saved.",
+	-- ChatCheck
+	chat_off = "Chat is off for this account, so other players can't see text you write. "
+		.. "Roblox turns chat off without an age check, or through account settings or parental controls.",
+	cannot_reach = "Roblox chat settings don't let your text reach this player (settings, age groups or a block).",
+	not_in_server = "That player isn't in this server.",
+	bad_player = "Something went wrong. Try again.",
+	error = "Couldn't check chat permissions right now. Try again in a moment.",
+	-- PlayerText
+	cooldown = "One change per minute. Try again a bit later.",
+	unknown_target = "You can't write there.",
+	bad_type = "Type some text first.",
+	empty = "Type some text first.",
+	too_long = "That's too long.",
+	filter_failed = "Couldn't check the text right now. Try again in a moment.",
+}
+
+-- `wait`: seconds left, from a "cooldown" result (result.wait).
+function Reasons.describe(reason: string?, wait: number?): string
+	if reason == "cooldown" and type(wait) == "number" then
+		return string.format("One change per minute. Try again in %d s.", wait)
+	end
+	return Reasons.Text[reason or ""] or "Not saved."
+end
+
+return Reasons
+]]></ProtectedString></Properties></Item></Item></Item><Item class="ServerScriptService" referent="RBX0000000A"><Properties><string name="Name">ServerScriptService</string></Properties><Item class="Folder" referent="RBX00000008"><Properties><string name="Name">ChatCheck</string></Properties><Item class="ModuleScript" referent="RBX00000006"><Properties><string name="Name">ChatCheck</string><ProtectedString name="Source"><![CDATA[--[[
+	ChatCheck (server): who may chat, and who may chat with whom.
+
+	A small wrapper over two TextChatService calls:
+	  TextChatService:CanUserChatAsync(userId)                -- may this player chat at all?
+	  TextChatService:CanUsersChatAsync(userIdFrom, userIdTo) -- may messages go from one player to the other?
+	Both yield, both can fail, both error when a user is not in this server, and CanUsersChatAsync works only in
+	server Scripts. This module adds:
+	  * pcall with retries. When Roblox can't answer, the answer is "no" (fail closed);
+	  * a cache that keeps only "yes" answers, for a short time. A "no" is asked again every time: it can turn
+	    into "yes" during the session, for example after the player completes an age check;
+	  * a short wait right after a player joins: answers given while a player is still joining can be wrong;
+	  * a reason code with every answer. ReplicatedStorage.ChatCheck.Reasons turns it into text for your UI.
+
+	The API only answers yes or no. It never says WHY (no age check, account settings, parental controls, age
+	groups or a block), so the reason codes say what was checked, never why Roblox said no.
+
+	Usage (Script):
+		local ChatCheck = require(game.ServerScriptService.ChatCheck.ChatCheck)
+		local ok, reason = ChatCheck.canChat(player)             -- false, "chat_off" = chat is off for this account
+		local ok2, reason2 = ChatCheck.canChatWith(alice, bob)   -- may Alice's text reach Bob?
+		local shown, hidden = ChatCheck.filterViewers(author, Players:GetPlayers())
+]]
+
+local Players = game:GetService("Players")
+local TextChatService = game:GetService("TextChatService")
+
+export type Reason = "ok" | "chat_off" | "cannot_reach" | "not_in_server" | "bad_player" | "error"
+
+local ChatCheck = {}
+
+ChatCheck.Settings = {
+	-- How long a "yes" is remembered. A "no" is never remembered.
+	YesCacheSeconds = 60,
+	-- Tries per question when the call errors (network, throttling). The pause grows: 0.5 s, 1 s, ...
+	Attempts = 3,
+	RetryDelay = 0.5,
+	-- Questions about a player who joined less than this many seconds ago wait until then.
+	JoinGraceSeconds = 5,
+}
+
+local robloxApi = {
+	canUserChat = function(userId: number): boolean
+		return TextChatService:CanUserChatAsync(userId)
+	end,
+	canUsersChat = function(fromId: number, toId: number): boolean
+		return TextChatService:CanUsersChatAsync(fromId, toId)
+	end,
+}
+local api = robloxApi
+
+local clock = os.clock
+local yesUntil: { [string]: number } = {} -- [cache key] = clock time the "yes" expires
+local joinedAt: { [number]: number } = {} -- [userId] = clock time the player joined
+
+local function userIdOf(player: any): number?
+	if typeof(player) == "Instance" then
+		return if player:IsA("Player") then player.UserId else nil
+	elseif type(player) == "table" and type(player.UserId) == "number" then
+		return player.UserId -- test doubles
+	end
+	return nil
+end
+
+local function isPlayerInServer(player: any): boolean
+	return typeof(player) == "Instance" and player:IsA("Player") and player.Parent == Players
+end
+local inServer = isPlayerInServer
+
+local function waitUntilJoined(userId: number)
+	local t = joinedAt[userId]
+	if t then
+		local left = ChatCheck.Settings.JoinGraceSeconds - (clock() - t)
+		if left > 0 then
+			task.wait(left)
+		end
+	end
+end
+
+-- Calls fn(...) with retries. Returns answered, yes.
+local function ask(fn, ...): (boolean, boolean)
+	local settings = ChatCheck.Settings
+	local attempts = math.max(1, settings.Attempts)
+	local lastError
+	for attempt = 1, attempts do
+		local ok, answer = pcall(fn, ...)
+		if ok and type(answer) == "boolean" then
+			return true, answer
+		end
+		lastError = if ok then "unexpected answer " .. tostring(answer) else answer
+		if attempt < attempts then
+			task.wait(settings.RetryDelay * attempt)
+		end
+	end
+	warn("[ChatCheck] Roblox did not answer:", lastError)
+	return false, false
+end
+
+local function cachedYes(key: string): boolean
+	local expires = yesUntil[key]
+	if expires and clock() < expires then
+		return true
+	end
+	yesUntil[key] = nil
+	return false
+end
+
+local function rememberYes(key: string)
+	yesUntil[key] = clock() + ChatCheck.Settings.YesCacheSeconds
+end
+
+-- May this player chat at all? Returns allowed, reason.
+-- reason: "ok" | "chat_off" (chat is off for this account) | "not_in_server" | "bad_player" | "error"
+function ChatCheck.canChat(player: any): (boolean, Reason)
+	local userId = userIdOf(player)
+	if not userId then
+		return false, "bad_player"
+	end
+	if not inServer(player) then
+		return false, "not_in_server"
+	end
+	local key = "u" .. userId
+	if cachedYes(key) then
+		return true, "ok"
+	end
+	waitUntilJoined(userId)
+	local answered, yes = ask(api.canUserChat, userId)
+	if not answered then
+		return false, if inServer(player) then "error" else "not_in_server"
+	end
+	if yes then
+		rememberYes(key)
+		return true, "ok"
+	end
+	return false, "chat_off"
+end
+
+-- May text from `from` reach `to`? Same rule TextChannel uses to deliver chat messages.
+-- Returns allowed, reason: "ok" | "cannot_reach" | "not_in_server" | "bad_player" | "error"
+function ChatCheck.canChatWith(from: any, to: any): (boolean, Reason)
+	local fromId, toId = userIdOf(from), userIdOf(to)
+	if not fromId or not toId then
+		return false, "bad_player"
+	end
+	if not inServer(from) or not inServer(to) then
+		return false, "not_in_server"
+	end
+	local key = "p" .. fromId .. ">" .. toId
+	if cachedYes(key) then
+		return true, "ok"
+	end
+	waitUntilJoined(fromId)
+	waitUntilJoined(toId)
+	local answered, yes = ask(api.canUsersChat, fromId, toId)
+	if not answered then
+		return false, if inServer(from) and inServer(to) then "error" else "not_in_server"
+	end
+	if yes then
+		rememberYes(key)
+		return true, "ok"
+	end
+	return false, "cannot_reach"
+end
+
+-- Splits `viewers` into the players who may see text written by `author` and the ones who may not.
+-- The author is always in `shown`. Checks run in parallel; the call yields until all are answered.
+function ChatCheck.filterViewers(author: any, viewers: { any }): ({ any }, { any })
+	local allowed = table.create(#viewers, false)
+	local pending = 0
+	local waiting = false
+	local thread = coroutine.running()
+	for i, viewer in viewers do
+		if viewer == author then
+			allowed[i] = true
+		else
+			pending += 1
+			task.spawn(function()
+				local ok, yes = pcall(ChatCheck.canChatWith, author, viewer)
+				allowed[i] = ok and yes == true
+				pending -= 1
+				if pending == 0 and waiting then
+					task.spawn(thread)
+				end
+			end)
+		end
+	end
+	if pending > 0 then
+		waiting = true
+		coroutine.yield()
+	end
+	local shown, hidden = {}, {}
+	for i, viewer in viewers do
+		table.insert(if allowed[i] then shown else hidden, viewer)
+	end
+	return shown, hidden
+end
+
+local function forget(userId: number)
+	joinedAt[userId] = nil
+	for key in table.clone(yesUntil) do
+		if key == "u" .. userId then
+			yesUntil[key] = nil
+		else
+			local a, b = string.match(key, "^p(%-?%d+)>(%-?%d+)$")
+			if tonumber(a) == userId or tonumber(b) == userId then
+				yesUntil[key] = nil
+			end
+		end
+	end
+end
+
+Players.PlayerAdded:Connect(function(player)
+	joinedAt[player.UserId] = clock()
+end)
+Players.PlayerRemoving:Connect(function(player)
+	forget(player.UserId)
+end)
+for _, player in Players:GetPlayers() do
+	-- Join time unknown: count from now (at worst one short wait).
+	joinedAt[player.UserId] = clock()
+end
+
+-- Test hooks (used by tests/ChatCheckTest). Do not call these in your game.
+function ChatCheck._setApi(fake)
+	api = fake or robloxApi
+end
+function ChatCheck._setClock(fn)
+	clock = fn or os.clock
+end
+function ChatCheck._setInServer(fn)
+	inServer = fn or isPlayerInServer
+end
+function ChatCheck._markJoined(player: any)
+	local userId = userIdOf(player)
+	if userId then
+		joinedAt[userId] = clock()
+	end
+end
+function ChatCheck._reset()
+	table.clear(yesUntil)
+	table.clear(joinedAt)
+end
+
+return ChatCheck
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX00000007"><Properties><string name="Name">PlayerText</string><ProtectedString name="Source"><![CDATA[--[[
+	PlayerText (server): an example of text other players see, such as a sign or a pet name, built on ChatCheck.
+
+	PlayerText.submit(author, key, text, maxLength) does, in this order:
+	  1. input checks: a string, not empty, not longer than maxLength characters;
+	  2. the author must be allowed to chat (CanUserChatAsync). If not, nobody sees the text;
+	  3. one change per player every Settings.CooldownSeconds (60), on the server, shared by every key: a pet name
+	     right after a sign waits too. Roblox asks for at least one minute between submissions; a timer in the
+	     client UI doesn't count. Refused input (steps 1-2) doesn't start the timer; a failed filter does;
+	     leaving and rejoining doesn't reset it;
+	  4. TextService:FilterStringAsync + TextFilterResult:GetNonChatStringForBroadcastAsync;
+	  5. the filtered text is sent only to players the author may chat with (CanUsersChatAsync).
+	     Everyone else keeps seeing your default text (their client gets nil).
+	`key` says WHICH sign or pet ("Sign_12", "Pet_" .. userId). Clients get (key, text or nil) on
+	ReplicatedStorage.ChatCheckText and draw it (see StarterPlayerScripts.ChatCheckDemo).
+
+	Players who join later, and players who could not see the text before (a "no" can turn into a "yes", for
+	example after an age check), are checked again every RecheckSeconds. When the author leaves, their texts
+	are cleared for everyone.
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TextService = game:GetService("TextService")
+
+local ChatCheck = require(script.Parent.ChatCheck)
+
+local PlayerText = {}
+
+PlayerText.Settings = {
+	DefaultMaxLength = 60,
+	-- One change of text other players see, per player, per this many seconds, shared by every key.
+	-- Roblox asks for at least 60.
+	CooldownSeconds = 60,
+	-- How often players who can't see a text yet are checked again.
+	RecheckSeconds = 30,
+}
+
+type Entry = { author: any, text: string, seen: { [any]: boolean } }
+local current: { [string]: Entry } = {}
+local lastChange: { [number]: number } = {} -- [userId] = clock time of the last change that passed the checks
+local clock = os.clock
+
+local remote = ReplicatedStorage:FindFirstChild("ChatCheckText")
+if not remote then
+	remote = Instance.new("RemoteEvent")
+	remote.Name = "ChatCheckText"
+	remote.Parent = ReplicatedStorage
+end
+PlayerText.Remote = remote
+
+-- Default filter: returns the filtered text, or nil if filtering failed.
+local function robloxFilter(text: string, userId: number): string?
+	local ok, result = pcall(function()
+		return TextService:FilterStringAsync(text, userId, Enum.TextFilterContext.PublicChat)
+	end)
+	if not ok then
+		return nil
+	end
+	local ok2, broadcast = pcall(function()
+		return result:GetNonChatStringForBroadcastAsync()
+	end)
+	return if ok2 and type(broadcast) == "string" then broadcast else nil
+end
+local filter = robloxFilter
+
+local function robloxSend(viewer: Player, key: string, text: string?)
+	remote:FireClient(viewer, key, text)
+end
+local send = robloxSend
+
+local function robloxPlayers(): { any }
+	return Players:GetPlayers()
+end
+local listPlayers = robloxPlayers
+
+-- Control characters become spaces; spaces at both ends are trimmed. Emoji and other UTF-8 text stay.
+local function clean(text: string): string
+	text = text:gsub("%c", " ")
+	text = text:gsub("^%s+", ""):gsub("%s+$", "")
+	return text
+end
+
+-- Seconds `player` still has to wait before the next change (0 = can change now). For your UI.
+function PlayerText.waitFor(player: any): number
+	local last = player and lastChange[player.UserId]
+	if not last then
+		return 0
+	end
+	local left = PlayerText.Settings.CooldownSeconds - (clock() - last)
+	return if left > 0 then math.ceil(left) else 0
+end
+
+-- Returns { ok = true, text = filtered, shownTo = n, hiddenFrom = n }
+--      or { ok = false, reason = "cooldown", wait = seconds }
+--      or { ok = false, reason = "bad_type" | "empty" | "too_long" | "chat_off" | "filter_failed" | ... }
+function PlayerText.submit(author: any, key: string, text: any, maxLength: number?)
+	if type(key) ~= "string" or key == "" then
+		return { ok = false, reason = "unknown_target" }
+	end
+	if type(text) ~= "string" then
+		return { ok = false, reason = "bad_type" }
+	end
+	if #text > 1000 then -- refuse huge payloads before doing any work on them
+		return { ok = false, reason = "too_long" }
+	end
+	text = clean(text)
+	if text == "" then
+		return { ok = false, reason = "empty" }
+	end
+	local max = maxLength or PlayerText.Settings.DefaultMaxLength
+	local length = utf8.len(text)
+	if not length or length > max then
+		return { ok = false, reason = "too_long", max = max }
+	end
+
+	-- Roblox: if a player can't chat, they can't write text other players see either.
+	local canChat, reason = ChatCheck.canChat(author)
+	if not canChat then
+		return { ok = false, reason = reason }
+	end
+
+	-- One change per player per minute. Checked right here, after the last yield, so two requests sent at the
+	-- same time can't both pass.
+	local cooldown = PlayerText.Settings.CooldownSeconds
+	local now = clock()
+	local last = lastChange[author.UserId]
+	if last and now - last < cooldown then
+		return { ok = false, reason = "cooldown", wait = math.ceil(cooldown - (now - last)) }
+	end
+	-- The timer starts now, even if filtering fails: a failed attempt must not allow instant retries.
+	lastChange[author.UserId] = now
+
+	local filtered = filter(text, author.UserId)
+	if type(filtered) ~= "string" then
+		return { ok = false, reason = "filter_failed" }
+	end
+
+	local entry: Entry = { author = author, text = filtered, seen = {} }
+	current[key] = entry
+	local shown, hidden = ChatCheck.filterViewers(author, listPlayers())
+	if current[key] ~= entry then
+		-- A newer text for the same key arrived while we were checking: that one wins.
+		return { ok = true, text = filtered, shownTo = 0, hiddenFrom = 0, replaced = true }
+	end
+	for _, viewer in shown do
+		entry.seen[viewer] = true
+		send(viewer, key, filtered)
+	end
+	for _, viewer in hidden do
+		send(viewer, key, nil) -- they may still see an older text on this key
+	end
+	return { ok = true, text = filtered, shownTo = #shown, hiddenFrom = #hidden }
+end
+
+-- Sends texts to players who couldn't see them before, if Roblox now allows it. Runs every RecheckSeconds and
+-- when a player joins.
+function PlayerText.recheck()
+	for key, entry in table.clone(current) do
+		local unseen = {}
+		for _, viewer in listPlayers() do
+			if not entry.seen[viewer] then
+				table.insert(unseen, viewer)
+			end
+		end
+		if #unseen > 0 then
+			local shown = ChatCheck.filterViewers(entry.author, unseen)
+			if current[key] == entry then
+				for _, viewer in shown do
+					entry.seen[viewer] = true
+					send(viewer, key, entry.text)
+				end
+			end
+		end
+	end
+end
+
+-- Removes the text on `key` for everyone (they see your default text again).
+function PlayerText.clear(key: string)
+	if current[key] then
+		current[key] = nil
+		for _, viewer in listPlayers() do
+			send(viewer, key, nil)
+		end
+	end
+end
+
+-- The filtered text currently on `key` and its author, or nil.
+function PlayerText.get(key: string): (string?, any)
+	local entry = current[key]
+	if entry then
+		return entry.text, entry.author
+	end
+	return nil, nil
+end
+
+function PlayerText.removeAuthor(player: any)
+	for key, entry in table.clone(current) do
+		if entry.author == player then
+			PlayerText.clear(key)
+		end
+	end
+	for _, entry in current do
+		entry.seen[player] = nil
+	end
+end
+
+Players.PlayerAdded:Connect(function()
+	task.spawn(PlayerText.recheck) -- ChatCheck waits out the join by itself
+end)
+Players.PlayerRemoving:Connect(PlayerText.removeAuthor)
+
+-- Forgets timers that ran out. They are kept while running even after the player leaves, so leaving and
+-- rejoining doesn't reset the limit.
+local function prune()
+	local now = clock()
+	for userId, t in table.clone(lastChange) do
+		if now - t >= PlayerText.Settings.CooldownSeconds then
+			lastChange[userId] = nil
+		end
+	end
+end
+
+task.spawn(function()
+	while true do
+		task.wait(PlayerText.Settings.RecheckSeconds)
+		prune()
+		PlayerText.recheck()
+	end
+end)
+
+-- Test hooks (used by tests/ChatCheckTest). Do not call these in your game.
+function PlayerText._setClock(fn)
+	clock = fn or os.clock
+end
+function PlayerText._setFilter(fn)
+	filter = fn or robloxFilter
+end
+function PlayerText._setSend(fn)
+	send = fn or robloxSend
+end
+function PlayerText._setPlayers(fn)
+	listPlayers = fn or robloxPlayers
+end
+function PlayerText._reset()
+	table.clear(current)
+	table.clear(lastChange)
+end
+
+return PlayerText
+]]></ProtectedString></Properties></Item></Item><Item class="Script" referent="RBX00000009"><Properties><string name="Name">ChatCheckDemo</string><ProtectedString name="Source"><![CDATA[--[[
+	Chat Check Starter: demo world. A sign anyone can write on and a pet you can rename.
+	In your game, delete this script and keep ServerScriptService.ChatCheck, ReplicatedStorage.ChatCheck and the
+	label part of StarterPlayerScripts.ChatCheckDemo.
+
+	How a label works: the server never writes player text into a TextLabel (that would show it to everyone).
+	It tags the label "ChatCheckLabel" with the attributes ChatCheckKey and ChatCheckDefault; each client draws
+	the text it was sent for that key, or the default.
+]]
+
+local CollectionService = game:GetService("CollectionService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+
+local PlayerText = require(ServerScriptService:WaitForChild("ChatCheck"):WaitForChild("PlayerText"))
+
+-- The keys clients may write to, and their max length. Never let a client pick any key it likes.
+local TARGETS = {
+	DemoSign = { MaxLength = 60 },
+	DemoPet = { MaxLength = 20 },
+}
+
+local function part(name: string, size: Vector3, cframe: CFrame, color: Color3): Part
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Anchored = true
+	p.Size = size
+	p.CFrame = cframe
+	p.Color = color
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	return p
+end
+
+local function label(parent: Instance, key: string, default: string): TextLabel
+	local l = Instance.new("TextLabel")
+	l.Name = "Text"
+	l.Size = UDim2.fromScale(1, 1)
+	l.BackgroundTransparency = 1
+	l.TextScaled = true
+	l.Font = Enum.Font.GothamBold
+	l.Text = default
+	l:SetAttribute("ChatCheckKey", key)
+	l:SetAttribute("ChatCheckDefault", default)
+	CollectionService:AddTag(l, "ChatCheckLabel")
+	l.Parent = parent
+	return l
+end
+
+local function prompt(parent: Instance, action: string, objectText: string, key: string)
+	local pp = Instance.new("ProximityPrompt")
+	pp.ActionText = action
+	pp.ObjectText = objectText
+	pp.HoldDuration = 0
+	pp.MaxActivationDistance = 12
+	pp.RequiresLineOfSight = false
+	pp:SetAttribute("ChatCheckKey", key)
+	pp:SetAttribute("ChatCheckMax", TARGETS[key].MaxLength)
+	pp.Parent = parent
+end
+
+local world = Instance.new("Model")
+world.Name = "ChatCheckDemo"
+
+-- Sign
+local sign = part("Sign", Vector3.new(10, 5, 0.6), CFrame.new(-8, 4.5, -14), Color3.fromRGB(120, 86, 56))
+part("SignPost", Vector3.new(0.8, 4, 0.8), CFrame.new(-8, 1, -14), Color3.fromRGB(90, 64, 42)).Parent = world
+local surfaceGui = Instance.new("SurfaceGui")
+surfaceGui.Face = Enum.NormalId.Back
+surfaceGui.PixelsPerStud = 40
+surfaceGui.Parent = sign
+label(surfaceGui, "DemoSign", "Write on me").TextColor3 = Color3.fromRGB(255, 244, 214)
+prompt(sign, "Write", "Sign", "DemoSign")
+sign.Parent = world
+
+-- Pet
+local pet = part("Pet", Vector3.new(2.5, 2.5, 2.5), CFrame.new(8, 1.25, -14), Color3.fromRGB(255, 170, 60))
+pet.Shape = Enum.PartType.Ball
+local billboard = Instance.new("BillboardGui")
+billboard.Size = UDim2.new(0, 200, 0, 40)
+billboard.StudsOffset = Vector3.new(0, 2.6, 0)
+billboard.AlwaysOnTop = true
+billboard.Parent = pet
+local petLabel = label(billboard, "DemoPet", "Pet")
+petLabel.TextColor3 = Color3.new(1, 1, 1)
+petLabel.TextStrokeTransparency = 0.4
+prompt(pet, "Rename", "Pet", "DemoPet")
+pet.Parent = world
+
+world.Parent = workspace
+
+-- The one way a client can put text where others see it.
+local submit = Instance.new("RemoteFunction")
+submit.Name = "ChatCheckSubmit"
+submit.OnServerInvoke = function(player: Player, key: any, text: any)
+	local target = type(key) == "string" and TARGETS[key]
+	if not target then
+		return { ok = false, reason = "unknown_target" }
+	end
+	return PlayerText.submit(player, key, text, target.MaxLength)
+end
+submit.Parent = ReplicatedStorage
+]]></ProtectedString></Properties></Item></Item><Item class="StarterPlayer" referent="RBX0000000C"><Properties><string name="Name">StarterPlayer</string></Properties><Item class="StarterPlayerScripts" referent="RBX0000000D"><Properties><string name="Name">StarterPlayerScripts</string></Properties><Item class="LocalScript" referent="RBX0000000B"><Properties><string name="Name">ChatCheckDemo</string><ProtectedString name="Source"><![CDATA[--[[
+	Chat Check Starter: demo client.
+	Part 1 (keep in your game): draws player text on every TextLabel tagged "ChatCheckLabel", from what the
+	server sent for its ChatCheckKey, or the label's ChatCheckDefault attribute.
+	Part 2 (demo only): a small window to write on the sign or rename the pet.
+]]
+
+local CollectionService = game:GetService("CollectionService")
+local Players = game:GetService("Players")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TextChatService = game:GetService("TextChatService")
+
+local Reasons = require(ReplicatedStorage:WaitForChild("ChatCheck"):WaitForChild("Reasons"))
+local player = Players.LocalPlayer
+
+-- Part 1: labels -------------------------------------------------------------------------------------------
+local latest: { [string]: string } = {} -- [key] = filtered text this client may see
+
+local function draw(textLabel: Instance)
+	if not textLabel:IsA("TextLabel") then
+		return
+	end
+	local key = textLabel:GetAttribute("ChatCheckKey")
+	if type(key) ~= "string" then
+		return
+	end
+	textLabel.Text = latest[key] or textLabel:GetAttribute("ChatCheckDefault") or ""
+end
+
+local function redraw(key: string)
+	for _, textLabel in CollectionService:GetTagged("ChatCheckLabel") do
+		if textLabel:GetAttribute("ChatCheckKey") == key then
+			draw(textLabel)
+		end
+	end
+end
+
+ReplicatedStorage:WaitForChild("ChatCheckText").OnClientEvent:Connect(function(key: string, text: string?)
+	latest[key] = text
+	redraw(key)
+end)
+CollectionService:GetInstanceAddedSignal("ChatCheckLabel"):Connect(draw)
+for _, textLabel in CollectionService:GetTagged("ChatCheckLabel") do
+	draw(textLabel)
+end
+
+-- Part 2: demo window --------------------------------------------------------------------------------------
+local submit = ReplicatedStorage:WaitForChild("ChatCheckSubmit")
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "ChatCheckDemo"
+gui.ResetOnSpawn = false
+
+local banner = Instance.new("TextLabel")
+banner.Name = "Banner"
+banner.Size = UDim2.new(0, 520, 0, 56)
+banner.Position = UDim2.new(0.5, -260, 0, 12)
+banner.BackgroundColor3 = Color3.fromRGB(60, 40, 40)
+banner.TextColor3 = Color3.new(1, 1, 1)
+banner.TextWrapped = true
+banner.TextSize = 15
+banner.Font = Enum.Font.Gotham
+banner.Visible = false
+banner.Parent = gui
+
+local panel = Instance.new("Frame")
+panel.Name = "Panel"
+panel.Size = UDim2.new(0, 360, 0, 170)
+panel.Position = UDim2.new(0.5, -180, 1, -200)
+panel.BackgroundColor3 = Color3.fromRGB(30, 32, 40)
+panel.Visible = false
+panel.Parent = gui
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -20, 0, 24)
+title.Position = UDim2.new(0, 10, 0, 8)
+title.BackgroundTransparency = 1
+title.TextColor3 = Color3.new(1, 1, 1)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 16
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = panel
+
+local box = Instance.new("TextBox")
+box.Size = UDim2.new(1, -20, 0, 34)
+box.Position = UDim2.new(0, 10, 0, 40)
+box.ClearTextOnFocus = false
+box.PlaceholderText = "Type here"
+box.Text = ""
+box.TextSize = 16
+box.Font = Enum.Font.Gotham
+box.Parent = panel
+
+local save = Instance.new("TextButton")
+save.Size = UDim2.new(0, 100, 0, 30)
+save.Position = UDim2.new(0, 10, 0, 82)
+save.Text = "Save"
+save.Font = Enum.Font.GothamBold
+save.TextSize = 16
+save.Parent = panel
+
+local close = Instance.new("TextButton")
+close.Size = UDim2.new(0, 80, 0, 30)
+close.Position = UDim2.new(0, 120, 0, 82)
+close.Text = "Close"
+close.Font = Enum.Font.Gotham
+close.TextSize = 16
+close.Parent = panel
+
+local status = Instance.new("TextLabel")
+status.Name = "Status"
+status.Size = UDim2.new(1, -20, 0, 44)
+status.Position = UDim2.new(0, 10, 0, 118)
+status.BackgroundTransparency = 1
+status.TextColor3 = Color3.fromRGB(220, 220, 220)
+status.TextWrapped = true
+status.TextSize = 14
+status.Font = Enum.Font.Gotham
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.Parent = panel
+
+gui.Parent = player:WaitForChild("PlayerGui")
+
+-- A LocalScript may ask CanUserChatAsync about its own player only. The server checks again on every save:
+-- this is just to tell the player early.
+task.spawn(function()
+	local ok, canChat = pcall(function()
+		return TextChatService:CanUserChatAsync(player.UserId)
+	end)
+	if ok and canChat == false then
+		banner.Text = Reasons.describe("chat_off")
+		banner.Visible = true
+	end
+end)
+
+local openKey: string? = nil
+
+ProximityPromptService.PromptTriggered:Connect(function(prompt)
+	local key = prompt:GetAttribute("ChatCheckKey")
+	if type(key) ~= "string" then
+		return
+	end
+	openKey = key
+	title.Text = (prompt.ObjectText ~= "" and prompt.ObjectText or key) .. " (max " .. tostring(prompt:GetAttribute("ChatCheckMax")) .. ")"
+	status.Text = ""
+	panel.Visible = true
+	box:CaptureFocus()
+end)
+
+close.Activated:Connect(function()
+	panel.Visible = false
+	openKey = nil
+end)
+
+local busy = false
+save.Activated:Connect(function()
+	if busy or not openKey then
+		return
+	end
+	busy = true
+	status.Text = "Checking..."
+	local ok, result = pcall(function()
+		return submit:InvokeServer(openKey, box.Text)
+	end)
+	if not ok or type(result) ~= "table" then
+		status.Text = Reasons.describe("error")
+	elseif result.ok then
+		local total = (result.shownTo or 0) + (result.hiddenFrom or 0)
+		status.Text = string.format("Saved. %d of %d players here can see it (you included).", result.shownTo or 0, total)
+	else
+		status.Text = Reasons.describe(result.reason, result.wait)
+	end
+	busy = false
+end)
+]]></ProtectedString></Properties></Item></Item></Item><Item class="TextChatService" referent="RBX0000000E"><Properties><string name="Name">TextChatService</string><token name="ChatVersion">1</token></Properties></Item></roblox>

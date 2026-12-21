@@ -1,0 +1,19 @@
+{
+  "name": "ChatCheckStarter",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "ChatCheck": {
+        "$path": "src/ReplicatedStorage/ChatCheck"
+      }
+    },
+    "ServerScriptService": {
+      "$path": "src/ServerScriptService"
+    },
+    "StarterPlayer": {
+      "StarterPlayerScripts": {
+        "$path": "src/StarterPlayer/StarterPlayerScripts"
+      }
+    }
+  }
+}
